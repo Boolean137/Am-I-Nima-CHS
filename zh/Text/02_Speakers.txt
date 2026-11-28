@@ -1,0 +1,9 @@
+???=???
+YOU=你
+MOM=妈妈
+PEARL=珀尔
+NIMA=妮玛
+TIFFANY=蒂芙尼
+LIFEGUARD=救生员
+COACH=教练
+ANNABELLE=安娜贝尔
