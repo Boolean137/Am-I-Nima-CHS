@@ -9,7 +9,9 @@ using HarmonyLib;
 using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.TextCore;
 using UnityEngine.TextCore.LowLevel;
+using UnityEngine.UI;
 
 namespace NimaChinesePatch
 {
@@ -29,6 +31,30 @@ namespace NimaChinesePatch
         private static TMP_FontAsset _handwritingFont = null;
         private static bool _loggedPrefabFonts = false;
         private static BepInEx.Logging.ManualLogSource _log;
+        private static Font _cjkOsFont = null;
+        private static string _cjkFontPath = null;
+        private static TMP_FontAsset _cjkFallbackFont = null;
+        private static bool _loggedCjkFallback = false;
+        private static readonly Dictionary<string, string> _categoryByZh = new Dictionary<string, string>
+        {
+            { "肉体与健康", "Body & Health" }, { "身体与健康", "Body & Health" },
+            { "生与死", "Life & Death" }, { "生死", "Life & Death" },
+            { "心理", "Mental" }, { "地点", "Locations" }, { "自然", "Nature" },
+            { "物品", "Objects" }, { "人际关系", "Relationships" },
+            { "预兆", "Prophetic" }, { "预言", "Prophetic" },
+            { "番茄男孩", "Tomato Boy" }, { "收藏", "Favourite" }
+        };
+        private static readonly Dictionary<string, string> _textureFiles = new Dictionary<string, string>
+        {
+            { "DiaryPages", "DiaryPages.png" }, { "DiaryPages_Night", "DiaryPages_Night.png" },
+            { "Basement_Corkboard", "Basement_Corkboard.png" }
+        };
+        private static readonly Dictionary<string, Texture2D> _texturesByFile = new Dictionary<string, Texture2D>();
+        private static readonly Dictionary<Sprite, Sprite> _zhByOriginal = new Dictionary<Sprite, Sprite>();
+        private static readonly Dictionary<Sprite, Sprite> _originalByZh = new Dictionary<Sprite, Sprite>();
+        private static readonly List<SpriteRenderer> _trackedRenderers = new List<SpriteRenderer>();
+        private static bool _originalArtworkMode;
+        private static HotkeyRunner _hotkeyHost;
 
         private void Awake()
         {
@@ -107,8 +133,46 @@ namespace NimaChinesePatch
                         harmony.Patch(mSetText, null, new HarmonyMethod(typeof(NimaChinesePatchPlugin), "ConceptSetTextPostfix"));
                 }
 
+                // 6. 中文分类筛选：调用期间使用英文内部键，随后恢复中文显示。
+                Type wordBankType = AccessTools.TypeByName("WordBank");
+                if (wordBankType != null)
+                {
+                    MethodInfo mFilter = AccessTools.Method(wordBankType, "ddfilter", new Type[] { typeof(int) });
+                    if (mFilter != null)
+                        harmony.Patch(mFilter, new HarmonyMethod(typeof(NimaChinesePatchPlugin), "FilterPrefix"),
+                            new HarmonyMethod(typeof(NimaChinesePatchPlugin), "FilterPostfix"));
+                }
+
+                // 7. 日记与软木板定点替换，不扫描其他场景贴图。
+                Type diaryType = AccessTools.TypeByName("DiaryController");
+                if (diaryType != null)
+                {
+                    MethodInfo mEnable = AccessTools.Method(diaryType, "OnEnable", Type.EmptyTypes);
+                    if (mEnable != null)
+                        harmony.Patch(mEnable, null, new HarmonyMethod(typeof(NimaChinesePatchPlugin), "DiaryPostfix"));
+                    MethodInfo mFadeIn = AccessTools.Method(diaryType, "FadeIn", Type.EmptyTypes);
+                    if (mFadeIn != null)
+                        harmony.Patch(mFadeIn, null, new HarmonyMethod(typeof(NimaChinesePatchPlugin), "DiaryPostfix"));
+                }
+                Type roomType = AccessTools.TypeByName("RoomSection");
+                if (roomType != null)
+                {
+                    MethodInfo mEnter = AccessTools.Method(roomType, "EnterRoomSection", Type.EmptyTypes);
+                    if (mEnter != null)
+                        harmony.Patch(mEnter, null, new HarmonyMethod(typeof(NimaChinesePatchPlugin), "RoomSectionPostfix"));
+                }
+
                 InitHandwritingFont();
+                InitDynamicCjkFallbackFont();
                 SceneManager.sceneLoaded += OnSceneLoaded;
+                AttachDynamicCjkFallback();
+                if (_hotkeyHost == null)
+                {
+                    GameObject host = new GameObject("___NimaChinesePatchHost");
+                    host.hideFlags = HideFlags.HideAndDontSave;
+                    UnityEngine.Object.DontDestroyOnLoad(host);
+                    _hotkeyHost = host.AddComponent<HotkeyRunner>();
+                }
 
                 Logger.LogInfo("NimaChinesePatch v1.1.0 loaded! SearchKeys=" + _searchTerms.Count + ", TransEntries=" + _exactTrans.Count);
             }
@@ -121,6 +185,303 @@ namespace NimaChinesePatch
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
             AttachHandwritingFallbackToTargetFonts();
+            AttachDynamicCjkFallback();
+        }
+
+        private static void InitDynamicCjkFallbackFont()
+        {
+            string fontDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+            string[] installed = Font.GetOSInstalledFontNames();
+            string baseFontName = "Arial";
+            if (installed != null && installed.Length > 0 && !Array.Exists(installed,
+                name => string.Equals(name, baseFontName, StringComparison.OrdinalIgnoreCase)))
+                baseFontName = installed[0];
+            string[] preferred = { "msyh.ttc", "Deng.ttf", "simhei.ttf", "simsun.ttc" };
+            foreach (string fileName in preferred)
+            {
+                string fontPath = Path.Combine(fontDirectory, fileName);
+                if (string.IsNullOrEmpty(fontDirectory) || !File.Exists(fontPath)) continue;
+                Font osFont = null;
+                TMP_FontAsset fa = null;
+                bool accepted = false;
+                try
+                {
+                    // Route the distinct marker before TMP first asks FontEngine to load its face.
+                    osFont = Font.CreateDynamicFontFromOSFont(baseFontName, 34);
+                    if (osFont == null) continue;
+                    _cjkOsFont = osFont;
+                    _cjkFontPath = fontPath;
+                    fa = TMP_FontAsset.CreateFontAsset(_cjkOsFont, 90, 9, GlyphRenderMode.SDFAA,
+                        2048, 2048, AtlasPopulationMode.Dynamic, true);
+                    if (fa == null) continue;
+                    fa.isMultiAtlasTexturesEnabled = true;
+                    FaceInfo faceInfo = fa.faceInfo;
+                    faceInfo.scale = 0.85f;
+                    fa.faceInfo = faceInfo;
+                    string missing;
+                    bool ok = fa.TryAddCharacters("中文存档设置新", out missing);
+                    if (!ok || !string.IsNullOrEmpty(missing)) continue;
+                    _cjkOsFont.hideFlags = HideFlags.DontUnloadUnusedAsset;
+                    UnityEngine.Object.DontDestroyOnLoad(_cjkOsFont);
+                    fa.name = "NimaDynamicCJK_SDF";
+                    fa.hideFlags = HideFlags.DontUnloadUnusedAsset;
+                    UnityEngine.Object.DontDestroyOnLoad(fa);
+                    _cjkFallbackFont = fa;
+                    accepted = true;
+                    _log.LogInfo("Dynamic CJK fallback SDF created: " + fileName + " (family=" + fa.faceInfo.familyName + ")");
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning("Dynamic CJK font unavailable: " + fileName + " | " + ex.Message);
+                }
+                finally
+                {
+                    if (!accepted)
+                    {
+                        _cjkOsFont = null;
+                        _cjkFontPath = null;
+                        if (fa != null) UnityEngine.Object.Destroy(fa);
+                        if (osFont != null) UnityEngine.Object.Destroy(osFont);
+                    }
+                }
+            }
+            _log.LogInfo("No usable system CJK font; keeping the existing arialuni_sdf_u2022 fallback.");
+        }
+
+        private static void AttachDynamicCjkFallback()
+        {
+            if (_cjkFallbackFont == null) return;
+            Material material = _cjkFallbackFont.material;
+            if (material != null && material.shader == null)
+            {
+                TMP_FontAsset source = TMP_Settings.defaultFontAsset;
+                if (source != null && source.material != null && source.material.shader != null)
+                    material.shader = source.material.shader;
+                else
+                {
+                    foreach (TMP_FontAsset font in Resources.FindObjectsOfTypeAll<TMP_FontAsset>())
+                    {
+                        if (font != null && font.material != null && font.material.shader != null)
+                        {
+                            material.shader = font.material.shader;
+                            break;
+                        }
+                    }
+                }
+            }
+            List<TMP_FontAsset> fallbacks = TMP_Settings.fallbackFontAssets;
+            if (fallbacks == null) return;
+            if (fallbacks.IndexOf(_cjkFallbackFont) != 0)
+            {
+                fallbacks.Remove(_cjkFallbackFont);
+                fallbacks.Insert(0, _cjkFallbackFont);
+            }
+            if (!_loggedCjkFallback)
+            {
+                _log.LogInfo("Attached dynamic CJK fallback to TMP_Settings.fallbackFontAssets[0]");
+                _loggedCjkFallback = true;
+            }
+        }
+
+        private static void FilterPrefix(object __instance, int i, out string __state)
+        {
+            __state = null;
+            FieldInfo field = __instance.GetType().GetField("filterDropdown", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            TMP_Dropdown dropdown = field == null ? null : field.GetValue(__instance) as TMP_Dropdown;
+            if (ReferenceEquals(dropdown, null) || i <= 0 || i >= dropdown.options.Count) return;
+            string original = dropdown.options[i].text;
+            if (string.IsNullOrEmpty(original)) return;
+            string category;
+            string key = original.Trim(new char[] { ' ', '\t', '\r', '\n', '\u3000', '\u180e', '\u200b' });
+            if (_categoryByZh.TryGetValue(key, out category))
+            {
+                __state = original;
+                dropdown.options[i].text = category;
+            }
+        }
+
+        private static void FilterPostfix(object __instance, int i, string __state)
+        {
+            if (__state == null) return;
+            FieldInfo field = __instance.GetType().GetField("filterDropdown", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            TMP_Dropdown dropdown = (TMP_Dropdown)field.GetValue(__instance);
+            dropdown.options[i].text = __state;
+        }
+
+        private static void DiaryPostfix(object __instance)
+        {
+            FieldInfo field = __instance.GetType().GetField("diary", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            SpriteRenderer renderer = field.GetValue(__instance) as SpriteRenderer;
+            RefreshSprite(renderer);
+        }
+
+        private static void RoomSectionPostfix(object __instance)
+        {
+            _trackedRenderers.RemoveAll(renderer => renderer == null);
+            FieldInfo field = __instance.GetType().GetField("EnableObjects", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            IEnumerable<GameObject> objects = (IEnumerable<GameObject>)field.GetValue(__instance);
+            foreach (GameObject obj in objects)
+            {
+                if (obj == null) continue;
+                foreach (SpriteRenderer renderer in obj.GetComponentsInChildren<SpriteRenderer>(true))
+                    RefreshSprite(renderer);
+            }
+        }
+
+        private static string CustomTextureFile(string spriteName, string textureName)
+        {
+            string name = (spriteName ?? "") + " " + (textureName ?? "");
+            if (name.IndexOf("Basement_Corkboard", StringComparison.OrdinalIgnoreCase) >= 0)
+                return _textureFiles["Basement_Corkboard"];
+            if (name.IndexOf("DiaryPages", StringComparison.OrdinalIgnoreCase) >= 0)
+                return _textureFiles[name.IndexOf("Night", StringComparison.OrdinalIgnoreCase) >= 0 ? "DiaryPages_Night" : "DiaryPages"];
+            return null;
+        }
+
+        private static void RefreshSprite(SpriteRenderer renderer)
+        {
+            if (renderer == null || renderer.sprite == null) return;
+            Sprite original;
+            if (!_originalByZh.TryGetValue(renderer.sprite, out original)) original = renderer.sprite;
+            string textureFile = CustomTextureFile(original.name, original.texture == null ? null : original.texture.name);
+            if (textureFile == null) return;
+            // Track even when first encountered in original mode so F8 can restore Chinese later.
+            if (!_trackedRenderers.Contains(renderer)) _trackedRenderers.Add(renderer);
+            if (_originalArtworkMode)
+            {
+                renderer.sprite = original;
+                return;
+            }
+            Texture2D texture;
+            if (!_texturesByFile.TryGetValue(textureFile, out texture))
+            {
+                // Cache a failed attempt as null so a missing variant logs once, independently of the other.
+                _texturesByFile.Add(textureFile, null);
+                string path = Path.Combine(Paths.BepInExRootPath, "Translation", "zh", "Texture", textureFile);
+                if (!File.Exists(path))
+                {
+                    _log.LogWarning("Chinese texture not found: " + path);
+                    return;
+                }
+                try
+                {
+                    byte[] png = File.ReadAllBytes(path);
+                    Texture2D loaded = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                    if (!ImageConversion.LoadImage(loaded, png))
+                    {
+                        UnityEngine.Object.Destroy(loaded);
+                        throw new InvalidDataException("Unable to decode custom PNG: " + path);
+                    }
+                    texture = loaded;
+                    _texturesByFile[textureFile] = texture;
+                }
+                catch (Exception ex)
+                {
+                    _log.LogError("Chinese texture load failed: " + ex);
+                }
+            }
+            if (texture == null) return;
+            Sprite translated;
+            if (!_zhByOriginal.TryGetValue(original, out translated))
+            {
+                Rect rect = original.rect;
+                // Preserve the original geometry. The supplied texture is the same full-size asset.
+                if (rect.width != texture.width || rect.height != texture.height)
+                {
+                    _log.LogError("Chinese texture dimensions do not match " + original.name + ": " + rect.size);
+                    return;
+                }
+                Vector2 pivot = new Vector2(original.pivot.x / rect.width, original.pivot.y / rect.height);
+                translated = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), pivot, original.pixelsPerUnit);
+                translated.name = Path.GetFileNameWithoutExtension(textureFile) + "_zh";
+                _zhByOriginal.Add(original, translated);
+                _originalByZh.Add(translated, original);
+            }
+            renderer.sprite = translated;
+        }
+
+        private static void ToggleArtworkMode()
+        {
+            _originalArtworkMode = !_originalArtworkMode;
+            _trackedRenderers.RemoveAll(renderer => renderer == null);
+            foreach (SpriteRenderer renderer in _trackedRenderers)
+                RefreshSprite(renderer);
+            _log.LogInfo(_originalArtworkMode ? "F8: original artwork." : "F8: Chinese artwork.");
+        }
+
+        private sealed class HotkeyRunner : MonoBehaviour
+        {
+            private GameObject _toastRoot;
+            private TextMeshProUGUI _toastLabel;
+            private float _toastRemaining;
+
+            private void Start()
+            {
+                _log.LogInfo("NimaChinesePatch F8 artwork toggle active.");
+                AttachDynamicCjkFallback();
+            }
+
+            private void Update()
+            {
+                if (_toastRoot != null && _toastRoot.activeSelf)
+                {
+                    _toastRemaining -= Time.unscaledDeltaTime;
+                    if (_toastRemaining <= 0f) _toastRoot.SetActive(false);
+                }
+                if (Input.GetKeyDown(KeyCode.F8))
+                {
+                    ToggleArtworkMode();
+                    ShowToast(_originalArtworkMode ? "F8：场景原图" : "F8：中文重绘图");
+                }
+            }
+
+            private void ShowToast(string message)
+            {
+                if (_toastRoot == null)
+                {
+                    _toastRoot = new GameObject("CHS_F8_Toast", typeof(RectTransform), typeof(Canvas),
+                        typeof(CanvasScaler), typeof(CanvasGroup));
+                    _toastRoot.hideFlags = HideFlags.HideAndDontSave;
+                    _toastRoot.transform.SetParent(transform, false);
+                    Canvas canvas = _toastRoot.GetComponent<Canvas>();
+                    canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                    canvas.sortingOrder = 32767;
+                    CanvasScaler scaler = _toastRoot.GetComponent<CanvasScaler>();
+                    scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                    scaler.referenceResolution = new Vector2(1920f, 1080f);
+                    CanvasGroup group = _toastRoot.GetComponent<CanvasGroup>();
+                    group.blocksRaycasts = false;
+                    group.interactable = false;
+
+                    GameObject panel = new GameObject("Panel", typeof(RectTransform), typeof(Image));
+                    panel.transform.SetParent(_toastRoot.transform, false);
+                    Image background = panel.GetComponent<Image>();
+                    background.color = new Color(0.08f, 0.08f, 0.10f, 0.84f);
+                    background.raycastTarget = false;
+                    RectTransform panelRt = (RectTransform)panel.transform;
+                    panelRt.anchorMin = panelRt.anchorMax = panelRt.pivot = new Vector2(1f, 1f);
+                    panelRt.anchoredPosition = new Vector2(-28f, -24f);
+                    panelRt.sizeDelta = new Vector2(360f, 44f);
+
+                    GameObject text = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI));
+                    text.transform.SetParent(panel.transform, false);
+                    RectTransform textRt = (RectTransform)text.transform;
+                    textRt.anchorMin = Vector2.zero;
+                    textRt.anchorMax = Vector2.one;
+                    textRt.offsetMin = textRt.offsetMax = Vector2.zero;
+                    _toastLabel = text.GetComponent<TextMeshProUGUI>();
+                    _toastLabel.fontSize = 20f;
+                    _toastLabel.alignment = TextAlignmentOptions.Center;
+                    _toastLabel.color = Color.white;
+                    _toastLabel.raycastTarget = false;
+                    _toastLabel.enableWordWrapping = false;
+                    _toastLabel.overflowMode = TextOverflowModes.Overflow;
+                }
+                _toastLabel.text = message;
+                _toastRemaining = 2.2f;
+                _toastRoot.SetActive(true);
+            }
         }
 
         private void InitHandwritingFont()
@@ -181,11 +542,20 @@ namespace NimaChinesePatch
             }
         }
 
+        private static string GetRedirectFontPath(Font font)
+        {
+            if (font == null) return null;
+            if (font == _markerOsFont) return _ttfPath;
+            if (font == _cjkOsFont) return _cjkFontPath;
+            return null;
+        }
+
         private static bool LoadFontFace1Prefix(Font __0, ref FontEngineError __result)
         {
-            if (__0 != null && __0 == _markerOsFont && !string.IsNullOrEmpty(_ttfPath))
+            string path = GetRedirectFontPath(__0);
+            if (!string.IsNullOrEmpty(path))
             {
-                __result = FontEngine.LoadFontFace(_ttfPath);
+                __result = FontEngine.LoadFontFace(path);
                 return false;
             }
             return true;
@@ -193,9 +563,10 @@ namespace NimaChinesePatch
 
         private static bool LoadFontFace2Prefix(Font __0, int __1, ref FontEngineError __result)
         {
-            if (__0 != null && __0 == _markerOsFont && !string.IsNullOrEmpty(_ttfPath))
+            string path = GetRedirectFontPath(__0);
+            if (!string.IsNullOrEmpty(path))
             {
-                __result = FontEngine.LoadFontFace(_ttfPath, __1);
+                __result = FontEngine.LoadFontFace(path, __1);
                 return false;
             }
             return true;
@@ -203,9 +574,10 @@ namespace NimaChinesePatch
 
         private static bool LoadFontFace3Prefix(Font __0, int __1, int __2, ref FontEngineError __result)
         {
-            if (__0 != null && __0 == _markerOsFont && !string.IsNullOrEmpty(_ttfPath))
+            string path = GetRedirectFontPath(__0);
+            if (!string.IsNullOrEmpty(path))
             {
-                __result = FontEngine.LoadFontFace(_ttfPath, __1, __2);
+                __result = FontEngine.LoadFontFace(path, __1, __2);
                 return false;
             }
             return true;
